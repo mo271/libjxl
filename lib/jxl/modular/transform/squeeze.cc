@@ -19,6 +19,7 @@
 #include "lib/jxl/base/data_parallel.h"
 #include "lib/jxl/base/printf_macros.h"
 #include "lib/jxl/base/status.h"
+#include "lib/jxl/frame_dimensions.h"
 #include "lib/jxl/modular/modular_image.h"
 #include "lib/jxl/modular/transform/squeeze_params.h"
 #undef HWY_TARGET_INCLUDE
@@ -444,6 +445,93 @@ void DefaultSqueezeParameters(std::vector<SqueezeParams> *parameters,
     }
   }
   JXL_DEBUG_V(7, "that's it");
+}
+
+void TrimDefaultSqueezeParameters(const Image& image, size_t group_dim,
+                                  std::vector<SqueezeParams>* parameters) {
+  if (parameters->empty() || image.nb_meta_channels >= image.channel.size()) {
+    return;
+  }
+  struct ChannelDim {
+    size_t w;
+    size_t h;
+    int hshift;
+    int vshift;
+  };
+  std::vector<ChannelDim> sim;
+  sim.reserve(image.channel.size());
+  for (const Channel& ch : image.channel) {
+    sim.push_back({ch.w, ch.h, ch.hshift, ch.vshift});
+  }
+  size_t nb_meta = image.nb_meta_channels;
+  // Finding the longest valid prefix is equivalent to popping trailing steps
+  // while the resulting channel list violates LF/group tile-dimension bounds
+  // (allowing intermediate invalid prefixes).
+  size_t last_valid_len = 0;
+
+  for (size_t idx = 0; idx < parameters->size(); ++idx) {
+    const SqueezeParams& param = (*parameters)[idx];
+    if (param.num_c == 0 || param.begin_c >= sim.size() ||
+        param.num_c > sim.size() - param.begin_c) {
+      return;
+    }
+    const size_t begin = param.begin_c;
+    const size_t num = param.num_c;
+    const size_t end = begin + num;
+    if (begin < nb_meta) {
+      if (end > nb_meta || !param.in_place) return;
+      nb_meta += num;
+    }
+    for (size_t c = begin; c < end; ++c) {
+      if (sim[c].w == 0 || sim[c].h == 0) return;
+    }
+    const size_t offset = param.in_place ? end : sim.size();
+    for (size_t ic = 0; ic < num; ++ic) {
+      ChannelDim& cur = sim[begin + ic];
+      ChannelDim res = cur;
+      if (param.horizontal) {
+        const size_t w0 = (cur.w + 1) / 2;
+        res.w = cur.w - w0;
+        cur.w = w0;
+        if (cur.hshift >= 0 && cur.hshift < 64) {
+          cur.hshift++;
+        }
+        res.hshift = cur.hshift;
+      } else {
+        const size_t h0 = (cur.h + 1) / 2;
+        res.h = cur.h - h0;
+        cur.h = h0;
+        if (cur.vshift >= 0 && cur.vshift < 64) {
+          cur.vshift++;
+        }
+        res.vshift = cur.vshift;
+      }
+      sim.insert(sim.begin() + static_cast<std::ptrdiff_t>(offset + ic), res);
+    }
+
+    size_t c = nb_meta;
+    for (; c < sim.size(); ++c) {
+      if (sim[c].w > group_dim || sim[c].h > group_dim) break;
+    }
+    bool valid = true;
+    for (; c < sim.size(); ++c) {
+      const ChannelDim& ch = sim[c];
+      if (ch.w == 0 || ch.h == 0) continue;
+      if (ch.hshift < 0 || ch.vshift < 0) continue;
+      const int min_shift = std::min(ch.hshift, ch.vshift);
+      const int max_shift = std::max(ch.hshift, ch.vshift);
+      const size_t dim = group_dim * (min_shift >= 3 ? kBlockDim : 1);
+      if (static_cast<size_t>(max_shift) >= sizeof(size_t) * 8 ||
+          (dim >> max_shift) == 0) {
+        valid = false;
+        break;
+      }
+    }
+    if (valid) {
+      last_valid_len = idx + 1;
+    }
+  }
+  parameters->resize(last_valid_len);
 }
 
 Status CheckMetaSqueezeParams(const SqueezeParams &parameter,

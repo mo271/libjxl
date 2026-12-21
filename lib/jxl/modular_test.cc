@@ -54,6 +54,7 @@
 #include "lib/jxl/modular/encoding/encoding.h"
 #include "lib/jxl/modular/modular_image.h"
 #include "lib/jxl/modular/options.h"
+#include "lib/jxl/modular/transform/squeeze.h"
 #include "lib/jxl/modular/transform/squeeze_params.h"
 #include "lib/jxl/modular/transform/transform.h"
 #include "lib/jxl/padded_bytes.h"
@@ -862,6 +863,98 @@ TEST(ModularTest, GradientFastPathProperty9Wrap) {
       ASSERT_EQ(expected[x], actual[x]) << "x=" << x << " y=" << y;
     }
   }
+}
+
+TEST(ModularTest, TrimDefaultSqueezeParameters) {
+  JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
+  struct ChanSpec {
+    size_t w;
+    size_t h;
+    int hshift;
+    int vshift;
+  };
+  auto check = [&](size_t nb_meta, const std::vector<ChanSpec>& specs,
+                   size_t group_dim, size_t expected_raw,
+                   size_t expected_trimmed) {
+    Image img(memory_manager);
+    img.nb_meta_channels = nb_meta;
+    for (const auto& s : specs) {
+      JXL_TEST_ASSIGN_OR_DIE(Channel ch, Channel::Create(memory_manager, 0, 0,
+                                                         s.hshift, s.vshift));
+      ch.w = s.w;
+      ch.h = s.h;
+      img.channel.push_back(std::move(ch));
+    }
+    std::vector<SqueezeParams> params;
+    DefaultSqueezeParameters(&params, img);
+    EXPECT_EQ(expected_raw, params.size());
+    TrimDefaultSqueezeParameters(img, group_dim, &params);
+    EXPECT_EQ(expected_trimmed, params.size());
+  };
+
+  // 1x65537, 1 ch, group_dim=128: 14 -> 7.
+  check(0, {{1, 65537, 0, 0}}, 128, 14, 7);
+  // 1x32769, 3 ch, group_dim=128: 2 chroma + 13 vertical = 15 -> 8.
+  check(0, {{1, 32769, 0, 0}, {1, 32769, 0, 0}, {1, 32769, 0, 0}}, 128, 15, 8);
+  // 8x65665, 3 ch, group_dim=256: 2 chroma + 14 vertical = 16 -> 9.
+  check(0, {{8, 65665, 0, 0}, {8, 65665, 0, 0}, {8, 65665, 0, 0}}, 256, 16, 9);
+  // LF-group branch (min_shift >= 3 uses 8 * group_dim): 3 H + 17 V = 20 -> 13.
+  check(0, {{64, 524289, 0, 0}}, 128, 20, 13);
+  // Every non-empty prefix invalid -> trimmed to 0 steps.
+  check(0, {{1, 513, 0, 7}}, 128, 7, 0);
+  // Intermediate invalid prefix (1x129 at shift 0,8) becomes valid again once
+  // all channels fit in GlobalModular (<= group_dim): keep all 6 steps.
+  check(0, {{1, 257, 0, 7}}, 128, 6, 6);
+  // Leading oversized meta-channel is skipped.
+  check(1, {{4096, 1, -1, -1}, {1, 65537, 0, 0}}, 128, 14, 7);
+}
+
+TEST(ModularTest, DefaultSqueezeTrimmedOnDecode) {
+  JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
+  BitWriter writer(memory_manager);
+  ASSERT_TRUE(writer.WithMaxBits(128, LayerType::Header, nullptr, [&] {
+    GroupHeader header;
+    header.use_global_tree = true;
+    header.transforms.emplace_back();
+    header.transforms[0].id = TransformId::kSqueeze;
+    EXPECT_TRUE(Bundle::Write(header, &writer, LayerType::Header, nullptr));
+    writer.ZeroPadToByte();
+    return true;
+  }));
+  PaddedBytes bytes = std::move(writer).TakeBytes();
+
+  auto check_decode = [&](size_t w, size_t h, int nc, int init_vshift,
+                          size_t group_dim, size_t expected_steps,
+                          size_t expected_channels) {
+    JXL_TEST_ASSIGN_OR_DIE(Image decoded,
+                           Image::Create(memory_manager, w, h, 8, nc));
+    for (Channel& ch : decoded.channel) {
+      ch.vshift = init_vshift;
+    }
+    ModularOptions opts;
+    opts.max_chan_size = group_dim;
+    opts.group_dim = group_dim;
+    GroupHeader out_header;
+    BitReader reader(bytes);
+    Status status = ModularGenericDecompress(&reader, decoded, &out_header,
+                                             /*group_id=*/0, &opts,
+                                             /*undo_transforms=*/false);
+    ASSERT_TRUE(reader.Close());
+    ASSERT_TRUE(status);
+    ASSERT_EQ(1u, decoded.transform.size());
+    EXPECT_EQ(expected_steps, decoded.transform[0].squeezes.size());
+    EXPECT_EQ(expected_channels, decoded.channel.size());
+    if (expected_steps == 0) {
+      decoded.undo_transforms(out_header.wp_header);
+      EXPECT_FALSE(decoded.error);
+      EXPECT_EQ(expected_channels, decoded.channel.size());
+    }
+  };
+
+  check_decode(1, 65537, 1, 0, 128, 7, 8);
+  check_decode(8, 65665, 3, 0, 256, 9, 28);
+  // Trims to 0 steps; must not repopulate defaults in MetaSqueeze.
+  check_decode(1, 513, 1, 7, 128, 0, 1);
 }
 
 }  // namespace

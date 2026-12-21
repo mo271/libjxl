@@ -23,6 +23,7 @@
 // wavelet transform", IEEE Transactions on Image Processing, vol. 1, no. 2, pp.
 // 205-220, April 1992, doi: 10.1109/83.136597.
 
+#include <cstddef>
 #include <cstdlib>
 #include <vector>
 
@@ -78,6 +79,13 @@ inline pixel_type_w SmoothTendency(pixel_type_w B, pixel_type_w a,
 
 void DefaultSqueezeParameters(std::vector<SqueezeParams> *parameters,
                               const Image &image);
+
+// Trims trailing steps from a default Squeeze script in GlobalModular until the
+// resulting channel list satisfies LF/group tile-dimension bounds (ISO/IEC
+// 18181-1 Clause H.6.2.1), leaving `parameters` unchanged if a step cannot be
+// applied.
+void TrimDefaultSqueezeParameters(const Image& image, size_t group_dim,
+                                  std::vector<SqueezeParams>* parameters);
 
 Status CheckMetaSqueezeParams(const SqueezeParams &parameter, int num_channels);
 

@@ -30,6 +30,7 @@
 #include "lib/jxl/modular/encoding/dec_ma.h"
 #include "lib/jxl/modular/modular_image.h"
 #include "lib/jxl/modular/options.h"
+#include "lib/jxl/modular/transform/squeeze.h"
 #include "lib/jxl/modular/transform/transform.h"
 #include "lib/jxl/pack_signed.h"
 
@@ -576,6 +577,19 @@ Status ModularDecode(BitReader *br, Image &image, GroupHeader &header,
               header.transforms.size());
   image.transform = header.transforms;
   for (Transform &transform : image.transform) {
+    if (transform.id == TransformId::kSqueeze && transform.squeezes.empty() &&
+        options->group_dim != ModularOptions::kUnsetGroupDim &&
+        image.nb_meta_channels < image.channel.size()) {
+      std::vector<SqueezeParams> params;
+      DefaultSqueezeParameters(&params, image);
+      TrimDefaultSqueezeParameters(image, options->group_dim, &params);
+      if (params.empty()) {
+        // InvSqueeze is a no-op on empty parameters; skip MetaApply because
+        // MetaSqueeze would repopulate DefaultSqueezeParameters.
+        continue;
+      }
+      transform.squeezes = std::move(params);
+    }
     JXL_RETURN_IF_ERROR(transform.MetaApply(image));
   }
   if (image.error) {

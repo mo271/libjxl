@@ -64,7 +64,8 @@ struct ModularOptions {
   size_t max_chan_size = 0xFFFFFF;
 
   // Used during decoding for validation of transforms (sqeeezing) scheme.
-  size_t group_dim = 0x1FFFFFFF;
+  static constexpr size_t kUnsetGroupDim = 0x1FFFFFFF;
+  size_t group_dim = kUnsetGroupDim;
 
   /// Encode options:
   // Fraction of pixels to look at to learn a MA tree
